@@ -2,7 +2,7 @@ import os
 import json
 import math
 from typing import Dict, Any, List, Tuple, Generator
-from backend.config import OPENAI_API_KEY
+from backend.config import OPENAI_API_KEY, GEMINI_API_KEY
 
 # Fallback mechanism if chromadb is not installed/compilable on Windows
 CHROMA_AVAILABLE = False
@@ -16,22 +16,50 @@ except ImportError:
 
 # Simple Pure-Python Cosine-Similarity Vector Store to ensure 100% build compatibility on Windows.
 class PurePythonVectorStore:
-    def __init__(self, api_key: str):
-        import openai
-        self.client = openai.OpenAI(api_key=api_key)
+    def __init__(self, api_key: str, gemini_key: str = ""):
+        self.api_key = api_key
+        self.gemini_key = gemini_key
+        if api_key and "your_openai" not in api_key:
+            import openai
+            self.client = openai.OpenAI(api_key=api_key)
         self.storage = []  # list of dicts: {"vector": [...], "text": "...", "metadata": {...}}
 
     def _get_embedding(self, text: str) -> List[float]:
-        try:
-            response = self.client.embeddings.create(
-                input=[text],
-                model="text-embedding-3-small"
-            )
-            return response.data[0].embedding
-        except Exception as e:
-            print(f"[Embedding Error] Could not generate embedding: {e}")
-            # Mock embedding (1536 dims) if OpenAI key fails or is invalid during dry run
-            return [0.0] * 1536
+        # Try Gemini embedding REST API if Gemini key is available
+        if self.gemini_key and "your_gemini" not in self.gemini_key:
+            import urllib.request
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent?key={self.gemini_key}"
+                payload = {
+                    "model": "models/text-embedding-004",
+                    "content": {"parts": [{"text": text}]}
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    res_data = json.loads(response.read().decode("utf-8"))
+                    return res_data["embedding"]["values"]
+            except Exception as e:
+                print(f"[Gemini Embedding Error] {e}. Falling back...")
+
+        # Fallback to OpenAI if client is loaded
+        if hasattr(self, 'client'):
+            try:
+                response = self.client.embeddings.create(
+                    input=[text],
+                    model="text-embedding-3-small"
+                )
+                return response.data[0].embedding
+            except Exception as e:
+                print(f"[Embedding Error] Could not generate embedding: {e}")
+                
+        # Mock embedding fallback (768 or 1536 dims)
+        dims = 768 if (self.gemini_key and "your_gemini" not in self.gemini_key) else 1536
+        return [0.0] * dims
 
     def add_texts(self, texts: List[str], metadatas: List[Dict[str, Any]]):
         for text, meta in zip(texts, metadatas):
@@ -81,12 +109,13 @@ class PurePythonVectorStore:
 class RAGEngine:
     def __init__(self):
         self.api_key = OPENAI_API_KEY
+        self.gemini_key = GEMINI_API_KEY
         self.vector_db = None
         self.raw_video_data = {}  # Store video details for global context (key: "A" or "B")
         
-        # Check if OpenAI Key is configured, fallback warning
-        if not self.api_key:
-            print("[RAG WARNING] OPENAI_API_KEY is missing. RAG functionality will use static simulator responses.")
+        # Check if any key is configured
+        if not self.api_key and not self.gemini_key:
+            print("[RAG WARNING] No API key (OpenAI or Gemini) is configured. RAG will use simulation.")
 
     def reset_database(self):
         """Cleans and re-initializes the session vector database."""
@@ -96,7 +125,7 @@ class RAGEngine:
                 self.vector_db = None
             except Exception:
                 pass
-        self.vector_db = PurePythonVectorStore(self.api_key)
+        self.vector_db = PurePythonVectorStore(self.api_key, self.gemini_key)
         self.raw_video_data = {}
 
     def index_video_transcripts(self, video_a_data: Dict[str, Any], video_b_data: Dict[str, Any]):
@@ -157,8 +186,7 @@ class RAGEngine:
         if self.vector_db:
             self.vector_db.add_texts(chunks, metadatas)
         else:
-            # Fallback direct creation
-            self.vector_db = PurePythonVectorStore(self.api_key)
+            self.vector_db = PurePythonVectorStore(self.api_key, self.gemini_key)
             self.vector_db.add_texts(chunks, metadatas)
             
         print(f"[RAG SUCCESS] Chunked and indexed transcripts. Total Chunks: {len(chunks)} (Video A: {len(chunks_a)}, Video B: {len(chunks_b)})")
@@ -180,14 +208,15 @@ class RAGEngine:
 
     def get_streaming_response(self, user_query: str, chat_history: List[Dict[str, str]]) -> Generator[str, None, None]:
         """
-        Streams the LLM response using OpenAI GPT-4o-mini.
+        Streams the LLM response using OpenAI GPT-4o-mini or Gemini 1.5 Flash.
         Maintains conversational history, retrieves context chunks, and appends citations dynamically.
         """
-        import openai
+        has_gemini = self.gemini_key and "your_gemini" not in self.gemini_key
+        has_openai = self.api_key and "your_openai" not in self.api_key
         
-        # 1. Fallback Mode if OpenAI API Key is missing or default
-        if not self.api_key or "your_openai_api" in self.api_key:
-            yield "data: " + json.dumps({"token": "[SYSTEM NOTICE: You are running in SIMULATION mode because OPENAI_API_KEY is not configured. Please supply an OpenAI key in .env for full dynamic LLM responses.]\n\n"}) + "\n\n"
+        # 1. Fallback Mode if neither key is configured
+        if not has_gemini and not has_openai:
+            yield "data: " + json.dumps({"token": "[SYSTEM NOTICE: You are running in SIMULATION mode because no API key (OpenAI/Gemini) is configured in .env. Please supply an OpenAI or Gemini API key in .env for full live dynamic responses.]\n\n"}) + "\n\n"
             # Return static rich response based on question matching
             simulated_response = self._get_simulated_response(user_query)
             for char in simulated_response:
@@ -212,7 +241,6 @@ class RAGEngine:
             context_str += f"{chunk['text']}\n\n"
             
             # Format clean citation item
-            citation_label = f"Video {vid_id} ({platform})"
             citations_list.append({
                 "video_id": vid_id,
                 "platform": platform,
@@ -221,7 +249,7 @@ class RAGEngine:
                 "url": meta["url"]
             })
             
-        # Gather global stats to answer statistical queries directly and perfectly
+        # Gather global stats to answer statistical queries directly
         video_a_meta = self.raw_video_data.get("A", {})
         video_b_meta = self.raw_video_data.get("B", {})
         
@@ -266,41 +294,111 @@ class RAGEngine:
             "6. Make sure to present your findings cleanly."
         )
         
-        # 4. Compile Messages with Conversational History
-        messages = [{"role": "system", "content": system_prompt}]
-        for msg in chat_history[-6:]: # Limit to last 6 messages for stability
-            messages.append({"role": msg["role"], "content": msg["content"]})
-        messages.append({"role": "user", "content": user_query})
-        
-        # 5. Call OpenAI Streaming API
-        client = openai.OpenAI(api_key=self.api_key)
-        try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=messages,
-                temperature=0.7,
-                stream=True
-            )
+        # 4. Stream using Gemini API if configured (Free Dynamic Live RAG)
+        if has_gemini:
+            import urllib.request
             
-            # Send citations metadata structure first
-            yield "data: " + json.dumps({"citations": citations_list}) + "\n\n"
+            history_prompt = ""
+            for msg in chat_history[-6:]:
+                role_label = "Assistant" if msg["role"] == "assistant" else "User"
+                history_prompt += f"{role_label}: {msg['content']}\n\n"
+            history_prompt += f"User: {user_query}"
             
-            # Stream tokens
-            for chunk in response:
-                token = chunk.choices[0].delta.content if chunk.choices and chunk.choices[0].delta else None
-                if token:
-                    yield "data: " + json.dumps({"token": token}) + "\n\n"
+            prompt_content = f"{system_prompt}\n\nConversational Context:\n{history_prompt}"
+            
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt_content}]}],
+                "generationConfig": {
+                    "temperature": 0.7
+                }
+            }
+            
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:streamGenerateContent?key={self.gemini_key}"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+                
+                # Send citations first
+                yield "data: " + json.dumps({"citations": citations_list}) + "\n\n"
+                
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    buffer = ""
+                    brace_count = 0
+                    start_idx = -1
                     
-            yield "data: [DONE]\n\n"
+                    while True:
+                        chunk = response.read(1024)
+                        if not chunk:
+                            break
+                        buffer += chunk.decode("utf-8")
+                        
+                        i = 0
+                        while i < len(buffer):
+                            if buffer[i] == '{':
+                                if brace_count == 0:
+                                    start_idx = i
+                                brace_count += 1
+                            elif buffer[i] == '}':
+                                brace_count -= 1
+                                if brace_count == 0 and start_idx != -1:
+                                    json_str = buffer[start_idx:i+1]
+                                    try:
+                                        obj = json.loads(json_str)
+                                        text_chunk = obj["candidates"][0]["content"]["parts"][0]["text"]
+                                        yield "data: " + json.dumps({"token": text_chunk}) + "\n\n"
+                                    except Exception:
+                                        pass
+                                    buffer = buffer[i+1:]
+                                    i = -1
+                            i += 1
+                yield "data: [DONE]\n\n"
+                return
+            except Exception as e:
+                print(f"[Gemini Error] {e}. Falling back to simulation...")
+                yield "data: " + json.dumps({"token": f"\n\n[Gemini API Error: {e}]. Falling back to simulation...\n\n"}) + "\n\n"
+                simulated_response = self._get_simulated_response(user_query)
+                for char in simulated_response:
+                    yield "data: " + json.dumps({"token": char}) + "\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+        # 5. Stream using OpenAI API if OpenAI is configured
+        if has_openai:
+            import openai
             
-        except Exception as e:
-            print(f"[LLM Error] API call failed: {e}")
-            yield "data: " + json.dumps({"token": f"\n\n[API Error occurred: {e}].\nFalling back to simulated diagnostic response...\n\n"}) + "\n\n"
-            # fallback stream
-            simulated_response = self._get_simulated_response(user_query)
-            for char in simulated_response:
-                yield "data: " + json.dumps({"token": char}) + "\n\n"
-            yield "data: [DONE]\n\n"
+            messages = [{"role": "system", "content": system_prompt}]
+            for msg in chat_history[-6:]:
+                messages.append({"role": msg["role"], "content": msg["content"]})
+            messages.append({"role": "user", "content": user_query})
+            
+            client = openai.OpenAI(api_key=self.api_key)
+            try:
+                response = client.chat.completions.create(
+                    model="gpt-4o-mini",
+                    messages=messages,
+                    temperature=0.7,
+                    stream=True
+                )
+                
+                yield "data: " + json.dumps({"citations": citations_list}) + "\n\n"
+                
+                for chunk in response:
+                    token = chunk.choices[0].delta.content if chunk.choices and chunk.choices[0].delta else None
+                    if token:
+                        yield "data: " + json.dumps({"token": token}) + "\n\n"
+                        
+                yield "data: [DONE]\n\n"
+            except Exception as e:
+                print(f"[LLM Error] API call failed: {e}")
+                yield "data: " + json.dumps({"token": f"\n\n[OpenAI API Error occurred: {e}].\nFalling back to simulated diagnostic response...\n\n"}) + "\n\n"
+                simulated_response = self._get_simulated_response(user_query)
+                for char in simulated_response:
+                    yield "data: " + json.dumps({"token": char}) + "\n\n"
+                yield "data: [DONE]\n\n"
 
     def _get_simulated_response(self, query: str) -> str:
         """Returns detailed, high-fidelity mock responses for offline/simulation testing."""
